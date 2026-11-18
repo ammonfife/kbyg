@@ -1,0 +1,30 @@
+#!/bin/sh
+# BIGMAC one-tree guard (Ben, 2026-11-18): repos are worked in place on their own branch.
+# git runs this hook for EVERY ref update from ANY git binary (/usr/bin/git, Homebrew git,
+# the ~/bin shim), and --no-verify does not skip it. It refuses creating a new local
+# branch, which is what `checkout -b`, `switch -c`, `branch <new>` and `worktree add` do.
+# Allowed: updating existing branches (commits, pulls, resets), remote-tracking refs,
+# tags, stash, notes, and scripted backup/archive branches. A human passes with SIXTH_AGENT=ben.
+[ "$1" = "prepared" ] || exit 0
+[ "${SIXTH_AGENT:-}" = "ben" ] && exit 0
+[ "${AGENT_NAME:-}" = "ben" ] && exit 0
+zero="0000000000000000000000000000000000000000"
+zero256="0000000000000000000000000000000000000000000000000000000000000000"
+rc=0
+while read -r old new ref; do
+  case "$ref" in
+    refs/heads/*) ;;
+    *) continue ;;
+  esac
+  [ "$old" = "$zero" ] || [ "$old" = "$zero256" ] || continue
+  { [ "$new" = "$zero" ] || [ "$new" = "$zero256" ]; } && continue
+  name="${ref#refs/heads/}"
+  case "$name" in
+    main|master|prod|backup/*|archive/*) continue ;;
+  esac
+  cur="$(git symbolic-ref -q HEAD 2>/dev/null)"
+  [ "$cur" = "$ref" ] && [ -z "$(git for-each-ref --count=1 refs/heads 2>/dev/null)" ] && continue
+  echo "git-guard: REFUSED creating branch '$name' - no side branches or worktrees here; commit on the current branch (Ben 2026-11-18). Human override: SIXTH_AGENT=ben" 1>&2
+  rc=1
+done
+exit $rc
