@@ -1,30 +1,62 @@
 #!/bin/sh
-# BIGMAC one-tree guard (Ben, 2026-11-18): repos are worked in place on their own branch.
-# git runs this hook for EVERY ref update from ANY git binary (/usr/bin/git, Homebrew git,
-# the ~/bin shim), and --no-verify does not skip it. It refuses creating a new local
-# branch, which is what `checkout -b`, `switch -c`, `branch <new>` and `worktree add` do.
-# Allowed: updating existing branches (commits, pulls, resets), remote-tracking refs,
-# tags, stash, notes, and scripted backup/archive branches. A human passes with SIXTH_AGENT=ben.
-[ "$1" = "prepared" ] || exit 0
-[ "${SIXTH_AGENT:-}" = "ben" ] && exit 0
-[ "${AGENT_NAME:-}" = "ben" ] && exit 0
+# BIGMAC git guard (reference-transaction). Source: ~/bigmac-state/git-guard/ (install.sh puts
+# it in every repo's effective hooks dir). git runs this for EVERY ref update from ANY git
+# binary or shell (Homebrew, /usr/bin/git, the ~/bin shim, a Linux VM on a mounted repo), and
+# --no-verify does not skip it.
+#   2026-11-18  refuse creating side branches (one tree, one branch)
+#   2026-12-02  refuse moving main/master/prod to a commit that does not contain the old tip
+#               (reset --hard/--soft back, rebase rewriting it, commit --amend, branch -f) and
+#               deleting them; pin every stash entry under refs/rescue/ so no stash can be lost.
+#               Why: a Desktop agent's `git pull --rebase --autostash` died mid-rebase in
+#               bigmac-state and genomic, stranding work in a stash (todo 17892512192).
+# Only a deliberate human passes: SIXTH_AGENT=ben or AGENT_NAME=ben.
+phase="$1"
+input="$(cat)"
 zero="0000000000000000000000000000000000000000"
 zero256="0000000000000000000000000000000000000000000000000000000000000000"
+is_zero() { [ "$1" = "$zero" ] || [ "$1" = "$zero256" ]; }
+chain() {  # a repo's own reference-transaction hook, kept beside this one as .local
+  d="$(dirname "$0")"
+  [ -x "$d/reference-transaction.local" ] || return 0
+  printf '%s\n' "$input" | "$d/reference-transaction.local" "$phase"
+}
+
+if [ "$phase" = "committed" ]; then
+  printf '%s\n' "$input" | while read -r old new ref; do
+    [ "$ref" = "refs/stash" ] || continue
+    is_zero "$new" && continue
+    git update-ref "refs/rescue/stash-$(date +%Y%m%d-%H%M%S)-$(printf %.8s "$new")" "$new" 2>/dev/null
+  done
+  chain; exit 0
+fi
+[ "$phase" = "prepared" ] || { chain; exit $?; }
+if [ "${SIXTH_AGENT:-}" = "ben" ] || [ "${AGENT_NAME:-}" = "ben" ]; then chain; exit $?; fi
+
 rc=0
+tmp="$(printf '%s\n' "$input")"
 while read -r old new ref; do
-  case "$ref" in
-    refs/heads/*) ;;
-    *) continue ;;
-  esac
-  [ "$old" = "$zero" ] || [ "$old" = "$zero256" ] || continue
-  { [ "$new" = "$zero" ] || [ "$new" = "$zero256" ]; } && continue
+  case "$ref" in refs/heads/*) ;; *) continue ;; esac
   name="${ref#refs/heads/}"
-  case "$name" in
-    main|master|prod|backup/*|archive/*) continue ;;
-  esac
-  cur="$(git symbolic-ref -q HEAD 2>/dev/null)"
-  [ "$cur" = "$ref" ] && [ -z "$(git for-each-ref --count=1 refs/heads 2>/dev/null)" ] && continue
-  echo "git-guard: REFUSED creating branch '$name' - no side branches or worktrees here; commit on the current branch (Ben 2026-11-18). Human override: SIXTH_AGENT=ben" 1>&2
-  rc=1
-done
-exit $rc
+  if is_zero "$old"; then
+    is_zero "$new" && continue
+    case "$name" in main|master|prod|backup/*|archive/*) continue ;; esac
+    cur="$(git symbolic-ref -q HEAD 2>/dev/null)"
+    [ "$cur" = "$ref" ] && [ -z "$(git for-each-ref --count=1 refs/heads 2>/dev/null)" ] && continue
+    echo "git-guard: REFUSED creating branch '$name' - no side branches or worktrees; commit on the current branch (Ben 2026-11-18). Human override: SIXTH_AGENT=ben" 1>&2
+    rc=1; continue
+  fi
+  case "$name" in main|master|prod) ;; *) continue ;; esac
+  if is_zero "$new"; then
+    echo "git-guard: REFUSED deleting branch '$name'. Human override: SIXTH_AGENT=ben" 1>&2
+    rc=1; continue
+  fi
+  if ! git merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
+    echo "git-guard: REFUSED moving '$name' from $(printf %.9s "$old") to $(printf %.9s "$new"): the new commit does not contain the old tip, so this would drop or rewrite history (reset --hard/--soft back, rebase, commit --amend, branch -f)." 1>&2
+    echo "git-guard: make a new commit instead (undo by editing forward); bring other work in with 'git merge'. Human override: SIXTH_AGENT=ben" 1>&2
+    rc=1
+  fi
+done <<EOF
+$tmp
+EOF
+[ $rc -eq 0 ] || exit $rc
+chain; exit $?
